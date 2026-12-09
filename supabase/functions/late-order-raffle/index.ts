@@ -14,7 +14,67 @@ function jsonResponse(data: unknown, status = 200) {
   });
 }
 
-const pick = <T>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
+// ---- Sorteo ponderado (misma lógica que el admin) ----
+const normName = (s: string) => (s ?? "").trim().toLowerCase();
+
+function mondayOfWeek(dateStr: string) {
+  const d = new Date(dateStr + "T00:00:00");
+  const day = d.getDay();
+  const diff = day === 0 ? -6 : 1 - day;
+  d.setDate(d.getDate() + diff);
+  return d.toISOString().split("T")[0];
+}
+
+function daysBetween(a: string, b: string) {
+  const da = new Date(a + "T00:00:00").getTime();
+  const db = new Date(b + "T00:00:00").getTime();
+  return Math.round((db - da) / 86400000);
+}
+
+function yesterdayOf(dateStr: string) {
+  const d = new Date(dateStr + "T00:00:00");
+  d.setDate(d.getDate() - 1);
+  return d.toISOString().split("T")[0];
+}
+
+function weightFor(
+  name: string,
+  wins: { name: string; date: string }[],
+  today: string,
+  maxWeight = 14
+) {
+  const mine = wins.filter((w) => normName(w.name) === normName(name));
+  if (mine.length === 0) return maxWeight; // nunca ha ganado
+  const last = mine[mine.length - 1].date;
+  if (last === yesterdayOf(today)) return 0; // excluido el día siguiente
+  if (mondayOfWeek(last) === mondayOfWeek(today)) return 1; // misma semana
+  const days = daysBetween(last, today);
+  return Math.min(Math.max(days, 1), maxWeight);
+}
+
+function weightedPick(items: { name: string; weight: number }[], count: number): string[] {
+  const pool = items.map((x) => ({ ...x }));
+  const result: string[] = [];
+  for (let k = 0; k < count && pool.length; k++) {
+    const total = pool.reduce((s, p) => s + p.weight, 0);
+    if (total <= 0) {
+      const idx = Math.floor(Math.random() * pool.length);
+      result.push(pool[idx].name);
+      pool.splice(idx, 1);
+      continue;
+    }
+    let r = Math.random() * total;
+    let idx = 0;
+    for (; idx < pool.length; idx++) {
+      r -= pool[idx].weight;
+      if (r <= 0) break;
+    }
+    if (idx >= pool.length) idx = pool.length - 1;
+    result.push(pool[idx].name);
+    pool.splice(idx, 1);
+  }
+  return result;
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -43,7 +103,7 @@ Deno.serve(async (req) => {
     const { data: configs } = await supabaseAdmin
       .from("app_config")
       .select("key, value")
-      .in("key", ["nequi_raffle_winner", "pickup_winners", "pickup_raffle_history", "nequi_raffle_history"]);
+      .in("key", ["nequi_raffle_winner", "pickup_winners", "pickup_raffle_history"]);
 
     const nequiCfg = configs?.find((c) => c.key === "nequi_raffle_winner")?.value as
       | { name: string; phone?: string; date?: string }
@@ -53,9 +113,6 @@ Deno.serve(async (req) => {
       | undefined;
     const pickupHistory = configs?.find((c) => c.key === "pickup_raffle_history")?.value as
       | { wins?: { name: string; date: string }[] }
-      | undefined;
-    const nequiHistory = configs?.find((c) => c.key === "nequi_raffle_history")?.value as
-      | { wins?: { name: string; phone?: string; date: string }[] }
       | undefined;
 
     const messages: string[] = [];
@@ -108,9 +165,29 @@ Deno.serve(async (req) => {
       const pool = [
         { name: nequiCfg.name, phone: nequiCfg.phone ?? null },
         { name: order.customer_name, phone: order.customer_phone ?? null },
-      ].filter((p, i, a) => a.findIndex((x) => x.name === p.name) === i);
+      ].filter((p, i, a) => a.findIndex((x) => normName(x.name) === normName(p.name)) === i);
 
-      const winner = pick(pool);
+      // Historial Nequi (últimos 56 días) desde la tabla dedicada
+      const cutoff = new Date(menuDate + "T00:00:00");
+      cutoff.setDate(cutoff.getDate() - 56);
+      const { data: historyRows } = await supabaseAdmin
+        .from("nequi_raffle_winners")
+        .select("name, win_date")
+        .gte("win_date", cutoff.toISOString().split("T")[0])
+        .order("win_date", { ascending: true });
+      const historyWins = (historyRows ?? []).map((r) => ({ name: r.name, date: r.win_date }));
+
+      // Peso por candidato (escala 1-7, 0 = excluido)
+      const weighted = pool.map((p) => ({
+        ...p,
+        weight: weightFor(p.name, historyWins, menuDate, 7),
+      }));
+      let eligible = weighted.filter((w) => w.weight > 0);
+      // Fallback si todos quedaron excluidos
+      if (eligible.length === 0) eligible = weighted.map((w) => ({ ...w, weight: 1 }));
+
+      const [winnerName] = weightedPick(eligible, 1);
+      const winner = eligible.find((w) => w.name === winnerName) ?? eligible[0];
 
       await supabaseAdmin
         .from("app_config")

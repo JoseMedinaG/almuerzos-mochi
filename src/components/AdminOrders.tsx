@@ -40,14 +40,14 @@ function yesterdayOf(dateStr: string) {
   return d.toISOString().split("T")[0];
 }
 
-function weightFor(name: string, wins: { name: string; date: string }[], today: string) {
+function weightFor(name: string, wins: { name: string; date: string }[], today: string, maxWeight = 14) {
   const mine = wins.filter((w) => normalizeName(w.name) === normalizeName(name));
-  if (mine.length === 0) return 14; // nunca ha ganado
+  if (mine.length === 0) return maxWeight; // nunca ha ganado
   const last = mine[mine.length - 1].date;
   if (last === yesterdayOf(today)) return 0; // excluido el día siguiente
   if (mondayOfWeek(last) === mondayOfWeek(today)) return 1; // misma semana: probabilidad baja
   const days = daysBetween(last, today);
-  return Math.min(Math.max(days, 1), 14);
+  return Math.min(Math.max(days, 1), maxWeight);
 }
 
 function weightedPick(items: { name: string; weight: number }[], count: number): string[] {
@@ -202,29 +202,20 @@ export default function AdminOrders() {
 
   const nequiOrders = orders?.filter(o => o.payment_method === 'nequi') || [];
 
-  // Fetch previous raffle winner to exclude from next raffle
-  const { data: previousWinner } = useQuery({
-    queryKey: ['previousRaffleWinner'],
-    queryFn: async () => {
-      const { data } = await supabase
-        .from('app_config')
-        .select('value')
-        .eq('key', 'nequi_raffle_winner')
-        .maybeSingle();
-      return data?.value as { name: string } | null;
-    },
-  });
-
-  // Historial de responsables Nequi
+  // Historial de responsables Nequi (últimos 56 días) desde la tabla dedicada
   const { data: nequiHistory } = useQuery({
-    queryKey: ['nequiRaffleHistory'],
+    queryKey: ['nequiRaffleHistory', selectedDate],
     queryFn: async () => {
+      const cutoff = new Date(selectedDate + 'T00:00:00');
+      cutoff.setDate(cutoff.getDate() - 56);
       const { data } = await supabase
-        .from('app_config')
-        .select('value')
-        .eq('key', 'nequi_raffle_history')
-        .maybeSingle();
-      return (data?.value as { wins?: { name: string; phone?: string; date: string }[] } | null) ?? { wins: [] };
+        .from('nequi_raffle_winners')
+        .select('name, win_date')
+        .gte('win_date', cutoff.toISOString().split('T')[0])
+        .order('win_date', { ascending: true });
+      return {
+        wins: (data ?? []).map((r) => ({ name: r.name, date: r.win_date })),
+      };
     },
   });
 
@@ -234,37 +225,47 @@ export default function AdminOrders() {
     setIsRaffling(true);
     setNequiWinner(null);
 
-    // If more than 1 Nequi payer, exclude previous winner
-    let eligibleOrders = nequiOrders;
-    if (nequiOrders.length > 1 && previousWinner?.name) {
-      eligibleOrders = nequiOrders.filter(o => o.customer_name !== previousWinner.name);
-      // If all filtered out (unlikely), fall back to all
-      if (eligibleOrders.length === 0) eligibleOrders = nequiOrders;
+    // Clientes Nequi únicos del día (el sorteo es por persona)
+    const uniqueOrders = nequiOrders.filter(
+      (o, i, a) =>
+        a.findIndex((x) => normalizeName(x.customer_name) === normalizeName(o.customer_name)) === i
+    );
+
+    // Peso por candidato según historial Nequi (0 = excluido, escala 1-7)
+    const historyWins = nequiHistory?.wins ?? [];
+    const weighted = uniqueOrders.map((o) => ({
+      name: o.customer_name,
+      phone: o.customer_phone,
+      weight: weightFor(o.customer_name, historyWins, selectedDate, 7),
+    }));
+    let eligibleWeighted = weighted.filter((w) => w.weight > 0);
+    // Fallback si todos quedaron excluidos
+    if (eligibleWeighted.length === 0) {
+      eligibleWeighted = weighted.map((w) => ({ ...w, weight: 1 }));
     }
 
     // Animate through names for 2 seconds then pick winner
     const interval = setInterval(() => {
-      const randomIdx = Math.floor(Math.random() * eligibleOrders.length);
-      setNequiWinner(eligibleOrders[randomIdx].customer_name);
+      const randomIdx = Math.floor(Math.random() * eligibleWeighted.length);
+      setNequiWinner(eligibleWeighted[randomIdx].name);
     }, 100);
 
     setTimeout(async () => {
       clearInterval(interval);
-      const winnerIdx = Math.floor(Math.random() * eligibleOrders.length);
-      const winner = eligibleOrders[winnerIdx].customer_name;
+      const [winner] = weightedPick(eligibleWeighted, 1);
+      const winnerOrder = eligibleWeighted.find((w) => w.name === winner) ?? eligibleWeighted[0];
       setNequiWinner(winner);
       setIsRaffling(false);
 
       // Save winner to app_config so PublicOrdersView updates immediately
-      const winnerOrder = eligibleOrders[winnerIdx];
       await supabase
         .from('app_config')
-        .upsert({ key: 'nequi_raffle_winner', value: { name: winner, phone: winnerOrder.customer_phone, date: selectedDate } as any }, { onConflict: 'key' });
+        .upsert({ key: 'nequi_raffle_winner', value: { name: winner, phone: winnerOrder.phone, date: selectedDate } as any }, { onConflict: 'key' });
 
       // Guardar en tabla dedicada nequi_raffle_winners (un registro por día)
       await supabase
         .from('nequi_raffle_winners')
-        .upsert({ win_date: selectedDate, name: winner, phone: winnerOrder.customer_phone, amount: totalNequi }, { onConflict: 'win_date' });
+        .upsert({ win_date: selectedDate, name: winner, phone: winnerOrder.phone, amount: totalNequi }, { onConflict: 'win_date' });
 
       // Limpiar a máximo 14 registros
       const { data: oldRows } = await supabase
@@ -277,8 +278,8 @@ export default function AdminOrders() {
       }
 
       queryClient.invalidateQueries({ queryKey: ['raffleWinner'] });
-      queryClient.invalidateQueries({ queryKey: ['previousRaffleWinner'] });
       queryClient.invalidateQueries({ queryKey: ['nequiRaffleWinners'] });
+      queryClient.invalidateQueries({ queryKey: ['nequiRaffleHistory'] });
 
       // Send push notification to inform Nequi payers
       try {
